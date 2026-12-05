@@ -73,4 +73,6 @@ dependencies {
     // 注意：JitPack 上该库只发布到 0.14.0，后续 tag 未上仓库；升级 yt-dlp 靠 App 内「检查更新」
     implementation("com.github.yausername.youtubedl-android:library:0.14.0")
     implementation("com.github.yausername.youtubedl-android:ffmpeg:0.14.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

@@ -100,6 +100,8 @@ object RouterDataParser {
         var best: String? = null
         for (u in urls) {
             if (ext !in u) continue
+            // 与 SSR 通道一致：排除 only_audio=1 的纯音频流，别让它抢走视频地址
+            if (StreamUrl.isAudioOnly(u)) continue
             val b = best
             if (b == null || liveRank(u) < liveRank(b) ||
                 (liveRank(u) == liveRank(b) && u.length > b.length)

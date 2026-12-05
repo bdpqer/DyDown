@@ -117,6 +117,9 @@ object LivePageParser {
         var best: String? = null
         for (u in urls) {
             if (ext !in u) continue
+            // only_audio=1 是同页下发的纯音频流，路径也是 .flv，必须排除；
+            // 否则按长度比较时会抢过真正的视频地址，录出来只有声音。
+            if (StreamUrl.isAudioOnly(u)) continue
             val b = best
             if (b == null || rank(u) < rank(b) || (rank(u) == rank(b) && u.length > b.length)) best = u
         }

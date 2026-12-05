@@ -72,25 +72,39 @@ class LiveRecordService : Service() {
         )
 
         job = scope.launch {
-            val tmp = File(cacheDir, "live_$taskId.flv")
+            val hls = url.contains(".m3u8", ignoreCase = true)
+            // HLS 只能交给 ffmpeg 拉流，先落 TS（没有 moov 尾部，中途停止也不会整段作废）；
+            // FLV 则直接按字节录，最省 CPU。
+            val tmp = File(cacheDir, "live_$taskId.${if (hls) "ts" else "flv"}")
             runCatching { tmp.delete() }
+            android.util.Log.d(
+                "DyDown",
+                "live start task=$taskId hls=$hls host=${runCatching { java.net.URI(url).host }.getOrNull()}"
+            )
             try {
                 TaskRepo.setStatus(this@LiveRecordService, taskId, TStatus.RUNNING)
-                LiveRecorder.record(url, tmp) { bytes ->
-                    TaskRepo.setProgress(this@LiveRecordService, taskId, 0, bytes, -1)
-                    updateNotification(title, bytes)
+                if (hls) {
+                    Ffmpeg.recordHls(this@LiveRecordService, url, tmp) { bytes ->
+                        TaskRepo.setProgress(this@LiveRecordService, taskId, 0, bytes, -1)
+                        updateNotification(title, bytes)
+                    }
+                } else {
+                    LiveRecorder.record(url, tmp) { bytes ->
+                        TaskRepo.setProgress(this@LiveRecordService, taskId, 0, bytes, -1)
+                        updateNotification(title, bytes)
+                    }
                 }
-                withContext(NonCancellable) { finalize(taskId, tmp) }
+                withContext(NonCancellable) { finalize(taskId, tmp, hls) }
             } catch (e: CancellationException) {
                 // 用户主动停止 = 正常结束，已经录到的内容要保住
-                withContext(NonCancellable) { finalize(taskId, tmp) }
+                withContext(NonCancellable) { finalize(taskId, tmp, hls) }
                 throw e
             } catch (e: Exception) {
                 withContext(NonCancellable) {
                     val msg = e.message ?: "录制失败"
                     // 流被掐断 / 读超时时通常已经录到了大段内容，
                     // 先按正常流程落盘保住，只有确实没内容才判失败并清理。
-                    val saved = runCatching { finalize(taskId, tmp) }.getOrDefault(false)
+                    val saved = runCatching { finalize(taskId, tmp, hls) }.getOrDefault(false)
                     if (!saved) {
                         TaskRepo.setStatus(this@LiveRecordService, taskId, TStatus.FAILED, msg)
                         HistoryRepo.finishByTask(
@@ -109,21 +123,26 @@ class LiveRecordService : Service() {
     }
 
     /** @return 是否成功把成品写入相册（false 表示无有效内容或写入失败） */
-    private suspend fun finalize(taskId: Long, flv: File): Boolean {
-        if (!flv.exists() || flv.length() < 1024) {
+    private suspend fun finalize(taskId: Long, tmp: File, hls: Boolean): Boolean {
+        if (!tmp.exists() || tmp.length() < 1024) {
             TaskRepo.setStatus(this, taskId, TStatus.FAILED, "没有录到数据")
             HistoryRepo.finishByTask(this, taskId, HStatus.FAILED, error = "没有录到数据")
             return false
         }
         val mp4 = File(cacheDir, "live_$taskId.mp4")
-        val converted = Ffmpeg.toMp4(this, flv, mp4)
-        val src = if (converted) mp4 else flv
+        val converted = Ffmpeg.toMp4(this, tmp, mp4)
+        val src = if (converted) mp4 else tmp
+        val ext = if (converted) "mp4" else if (hls) "ts" else "flv"
+        android.util.Log.d(
+            "DyDown",
+            "live finalize task=$taskId hls=$hls converted=$converted ext=$ext ${src.length()}B"
+        )
 
         val task = TaskRepo.byId(this, taskId)
         val base = (task?.title?.ifBlank { "live" } ?: "live")
             .replace(Regex("""[\\/:*?"<>|\r\n\t]"""), "_")
             .take(50)
-        val name = "${base}_$taskId.${if (converted) "mp4" else "flv"}"
+        val name = "${base}_$taskId.$ext"
 
         // 直播成品跟随设置页的视频目录（此前硬编码 Movies/DyDown，设置项对直播无效）
         val dir = (application as DyDownApp).prefs.saveDir.trim().trimEnd('/')
@@ -132,7 +151,11 @@ class LiveRecordService : Service() {
         val saved = runCatching {
             MediaStoreWriter(this).saveVideo(
                 src, name, dir,
-                if (converted) "video/mp4" else "video/x-flv"
+                when {
+                    converted -> "video/mp4"
+                    hls -> "video/mp2t"
+                    else -> "video/x-flv"
+                }
             )
         }.onSuccess { uri ->
             TaskRepo.setStatus(this, taskId, TStatus.DONE)
@@ -144,7 +167,7 @@ class LiveRecordService : Service() {
         }.isSuccess
 
         runCatching {
-            flv.delete()
+            tmp.delete()
             if (converted) mp4.delete()
         }
         return saved
