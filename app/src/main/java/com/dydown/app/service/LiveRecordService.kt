@@ -12,6 +12,7 @@ import com.dydown.app.data.HistoryRepo
 import com.dydown.app.data.TStatus
 import com.dydown.app.data.TaskRepo
 import com.dydown.app.download.Ffmpeg
+import com.dydown.app.download.HevcFlv
 import com.dydown.app.download.LiveRecorder
 import com.dydown.app.download.MediaStoreWriter
 import com.dydown.app.download.Notifier
@@ -29,7 +30,8 @@ import java.util.Locale
 
 /**
  * 直播录制服务：前台服务，录制到停止为止（没有时长上限）。
- * 录完先落 .flv 保命，再用 ffmpeg 无损转封装成 mp4；ffmpeg 失败就保留 flv。
+ * H.264 的 FLV 直接原样保存；HEVC 的 FLV 很多播放器放不了，
+ * 录完转成 H.264 MP4 后只保留 MP4（转换失败则退回原始 FLV）。
  */
 class LiveRecordService : Service() {
 
@@ -129,13 +131,35 @@ class LiveRecordService : Service() {
             HistoryRepo.finishByTask(this, taskId, HStatus.FAILED, error = "没有录到数据")
             return false
         }
+        // H.264 的 FLV 直接保存原样（通用，手机播放器都能放）；
+        // HEVC 的 FLV 很多播放器放不了，转成 H.264 MP4 后只保留 MP4。
+        val hevc = !hls && HevcFlv.isHevc(tmp)
         val mp4 = File(cacheDir, "live_$taskId.mp4")
-        val converted = Ffmpeg.toMp4(this, tmp, mp4)
-        val src = if (converted) mp4 else tmp
-        val ext = if (converted) "mp4" else if (hls) "ts" else "flv"
+        val converted = if (hevc) Ffmpeg.hevcFlvToH264Mp4(this, tmp, mp4) else false
+        val src: File
+        val ext: String
+        val mime: String
+        when {
+            converted -> {
+                src = mp4
+                ext = "mp4"
+                mime = "video/mp4"
+            }
+            hls -> {
+                src = tmp
+                ext = "ts"
+                mime = "video/mp2t"
+            }
+            else -> {
+                src = tmp
+                ext = "flv"
+                mime = "video/x-flv"
+            }
+        }
         android.util.Log.d(
             "DyDown",
-            "live finalize task=$taskId hls=$hls converted=$converted ext=$ext ${src.length()}B"
+            "live finalize task=$taskId hls=$hls hevc=$hevc converted=$converted " +
+                "ext=$ext ${src.length()}B"
         )
 
         val task = TaskRepo.byId(this, taskId)
@@ -149,14 +173,7 @@ class LiveRecordService : Service() {
             .ifBlank { "Movies/DyDown" } + "/live"
         val bytes = src.length()
         val saved = runCatching {
-            MediaStoreWriter(this).saveVideo(
-                src, name, dir,
-                when {
-                    converted -> "video/mp4"
-                    hls -> "video/mp2t"
-                    else -> "video/x-flv"
-                }
-            )
+            MediaStoreWriter(this).saveVideo(src, name, dir, mime)
         }.onSuccess { uri ->
             TaskRepo.setStatus(this, taskId, TStatus.DONE)
             HistoryRepo.finishByTask(this, taskId, HStatus.OK, uri.toString(), dir, bytes)
@@ -166,9 +183,9 @@ class LiveRecordService : Service() {
             HistoryRepo.finishByTask(this, taskId, HStatus.FAILED, savedDir = dir, error = msg)
         }.isSuccess
 
+        // 转成功就只留 MP4，原始 HEVC FLV 删掉；失败则保留原始 FLV
         runCatching {
-            tmp.delete()
-            if (converted) mp4.delete()
+            if (converted) tmp.delete() else if (hevc) runCatching { mp4.delete() }
         }
         return saved
     }

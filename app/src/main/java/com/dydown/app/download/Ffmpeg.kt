@@ -109,6 +109,78 @@ object Ffmpeg {
         }.getOrDefault(false)
     }
 
+    /**
+     * 把 HEVC FLV 转成通用的 H.264 MP4。
+     * FFmpeg 5.1 不认识 FLV 里的 HEVC(codec id 12)，先由 HevcFlv 抽出 Annex-B
+     * 裸流；音频仍直接从原 FLV 读（5.1 支持 AAC），最后编码成 H.264 + AAC。
+     */
+    suspend fun hevcFlvToH264Mp4(context: Context, src: File, dest: File): Boolean =
+        withContext(Dispatchers.IO) {
+            if (!src.exists() || src.length() < 65_536) return@withContext false
+            val bin = locate(context) ?: return@withContext false
+            val pb = processBuilder(context, bin) ?: return@withContext false
+
+            val rawHevc = File(context.cacheDir, "hevc_${src.name}")
+            runCatching { rawHevc.delete() }
+            val info = HevcFlv.extract(src, rawHevc)
+                ?: return@withContext false
+
+            val result = try {
+                runCatching {
+                    runCatching { dest.delete() }
+                    val cmd = mutableListOf(
+                        bin.absolutePath,
+                        "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "hevc", "-r", info.fps.toString(), "-i", rawHevc.absolutePath
+                    )
+                    if (info.hasAudio) {
+                        cmd.addAll(
+                            listOf(
+                                "-i", src.absolutePath,
+                                "-filter_complex",
+                                "[0:v]setpts=PTS-STARTPTS[v];[1:a]asetpts=PTS-STARTPTS[a]",
+                                "-map", "[v]", "-map", "[a]",
+                                "-c:v", "libx264", "-preset", "ultrafast",
+                                "-crf", "26", "-pix_fmt", "yuv420p",
+                                "-c:a", "aac", "-b:a", "128k"
+                            )
+                        )
+                    } else {
+                        cmd.addAll(
+                            listOf(
+                                "-vf", "setpts=PTS-STARTPTS", "-map", "0:v:0",
+                                "-c:v", "libx264", "-preset", "ultrafast",
+                                "-crf", "26", "-pix_fmt", "yuv420p"
+                            )
+                        )
+                    }
+                    cmd.addAll(listOf("-shortest", "-movflags", "+faststart", dest.absolutePath))
+                    pb.command(cmd)
+                    pb.redirectOutput(ProcessBuilder.Redirect.to(File(context.cacheDir, "ffmpeg_hevc.log")))
+
+                    val process = pb.start()
+                    val finished = process.waitFor(600, TimeUnit.SECONDS)
+                    if (!finished) {
+                        process.destroyForcibly()
+                        process.waitFor(3, TimeUnit.SECONDS)
+                    }
+                    val ok = finished && process.exitValue() == 0 &&
+                        dest.exists() && dest.length() > 0
+                    if (!ok) {
+                        Log.w(
+                            "DyDown",
+                            "hevc->h264 failed exit=${if (finished) process.exitValue() else -1} " +
+                                "src=${src.name} ${src.length()}B"
+                        )
+                    }
+                    ok
+                }.getOrDefault(false)
+            } finally {
+                runCatching { rawHevc.delete() }
+            }
+            result
+        }
+
     /** 直播 CDN 需要的请求头：ffmpeg 不会自动带 WebView 的 Cookie/Referer */
     private fun liveHeaders(): String = buildString {
         append("Referer: https://live.douyin.com/\r\n")
