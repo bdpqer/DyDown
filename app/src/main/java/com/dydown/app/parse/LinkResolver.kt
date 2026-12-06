@@ -23,14 +23,20 @@ object LinkResolver {
 
     fun firstUrl(text: String): String? = urlRegex.find(text)?.value?.trimEnd('.', ',', '，', '。', '！', '？', ';', '；')
 
-    /** 从任意 URL（含 WebView 跳转后的最终地址）判定内容类型 */
+    /**
+     * 从任意 URL（含 WebView 跳转后的最终地址）判定内容类型。
+     *
+     * 顺序很关键：抖音 2026-12 起分享链接（主页、视频、图集）都带 sec_uid 参数，
+     * 必须先看作品自身的路径（video/note/slides/modal_id），最后才用 sec_uid 兜底判主页。
+     * 否则带 sec_uid 的视频链接会被误判成 USER，解析页直接报「这是主页链接」。
+     */
     fun classifyUrl(url: String): LinkKind? {
         if (Regex("""live\.douyin\.com/\d+""").containsMatchIn(url)) return LinkKind.LIVE
-        if (Regex("""/user/[^/?#\s]{8,}""").containsMatchIn(url)) return LinkKind.USER
-        if (Regex("""sec_uid=([^&\s]{8,})""").containsMatchIn(url)) return LinkKind.USER
         if (Regex("""/(?:share/)?(?:note|slides)/\d{6,}""").containsMatchIn(url)) return LinkKind.GALLERY
         if (Regex("""/(?:share/)?video/\d{6,}""").containsMatchIn(url)) return LinkKind.VIDEO
         if (Regex("""modal_id=\d{6,}""").containsMatchIn(url)) return LinkKind.VIDEO
+        if (Regex("""/(?:share/)?user/[^/?#\s]{8,}""").containsMatchIn(url)) return LinkKind.USER
+        if (Regex("""sec_uid=([^&\s]{8,})""").containsMatchIn(url)) return LinkKind.USER
         return null
     }
 
@@ -101,12 +107,14 @@ object LinkResolver {
     }
 
     private fun idOf(url: String): String? {
+        // 作品 ID 优先：抖音分享链接普遍带 sec_uid 参数，若先取 sec_uid 会把
+        // 视频链接的 aweme_id 错认成用户 ID，导致 RouterDataParser 精确匹配落空。
         Regex("""live\.douyin\.com/(\d+)""").find(url)?.let { return it.groupValues[1] }
-        Regex("""/user/([^/?#\s]{8,})""").find(url)?.let { return it.groupValues[1] }
-        Regex("""sec_user_id=([^&\s]{8,})""").find(url)?.let { return it.groupValues[1] }
-        Regex("""sec_uid=([^&\s]{8,})""").find(url)?.let { return it.groupValues[1] }
         Regex("""/(?:share/)?(?:note|slides|video)/(\d{6,})""").find(url)?.let { return it.groupValues[1] }
         Regex("""modal_id=(\d{6,})""").find(url)?.let { return it.groupValues[1] }
+        Regex("""/(?:share/)?user/([^/?#\s]{8,})""").find(url)?.let { return it.groupValues[1] }
+        Regex("""sec_user_id=([^&\s]{8,})""").find(url)?.let { return it.groupValues[1] }
+        Regex("""sec_uid=([^&\s]{8,})""").find(url)?.let { return it.groupValues[1] }
         return null
     }
 

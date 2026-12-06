@@ -124,17 +124,18 @@ class PageBridge(private val context: Context) {
             val view = ensureWebView()
             visited.clear()
             loadPage(view, pageUrl)
-            var json = pollJson(view, 15_000)
             var finalUrl = eval(view, "location.href") ?: pageUrl
 
-            // 从跳转链还原真实作品地址（短链→作品页的中间那跳）
+            // 从跳转链还原真实作品地址（短链→作品页的中间那跳），在首轮轮询前就算出目标 ID
             val canon = canonicalMediaUrl(pageUrl, visited, finalUrl)
             val id = canon?.let { LinkResolver.idFromUrl(it) }
+            // 轮询等到目标作品 ID 真正出现再返回（无关接口里的 insert_aweme_ids 不再误触发）
+            var json = pollJson(view, 20_000, id)
             // 当前页没抠到目标数据、且拿到了作品地址 → 重新直接加载作品页再抓一次
             if (canon != null && id != null && !json.contains(id)) {
                 loadedUrl = null
                 loadPage(view, canon)
-                json = pollJson(view, 15_000)
+                json = pollJson(view, 20_000, id)
                 finalUrl = eval(view, "location.href") ?: canon
             }
 
@@ -193,16 +194,21 @@ class PageBridge(private val context: Context) {
         delay(1000)
     }
 
-    private suspend fun pollJson(view: WebView, timeoutMs: Long): String {
+    private suspend fun pollJson(view: WebView, timeoutMs: Long, targetId: String? = null): String {
         var waited = 0L
+        var last = ""
         while (waited < timeoutMs) {
             // 等到捕获的接口响应 / SSR 里出现真实媒体字段才返回
-            if (eval(view, READY_JS) == "Y") return eval(view, EXTRACT_JS)
+            if (eval(view, READY_JS) == "Y") {
+                last = eval(view, EXTRACT_JS)
+                // 有目标作品 ID 时，必须等它出现在数据里才算抓到；否则可能只抓到 social/count 等旁支响应
+                if (targetId.isNullOrBlank() || last.contains(targetId)) return last
+            }
             delay(500)
             waited += 500
         }
         // 超时也返回当前内容，便于诊断
-        return eval(view, EXTRACT_JS)
+        return if (last.isNotEmpty()) last else eval(view, EXTRACT_JS)
     }
 
     // —— 页面内 fetch 兜底（主页翻页用） ——
@@ -350,7 +356,7 @@ class PageBridge(private val context: Context) {
                 "window.__DY_CAPTURE__=[];window.__DY_URLS__=[];" +
                 "function rec(t,u){try{" +
                 "if(typeof t!=='string'||t.length<20||t.length>3000000)return;" +
-                "if(t.indexOf('aweme_id')>=0||t.indexOf('play_addr')>=0||t.indexOf('flv_pull_url')>=0||" +
+                "if(/\"aweme_id\"\\s*:/.test(t)||t.indexOf('play_addr')>=0||t.indexOf('flv_pull_url')>=0||" +
                 "t.indexOf('hls_pull_url')>=0||t.indexOf('live_core_sdk_data')>=0||" +
                 "t.indexOf('stream_url')>=0||t.indexOf('image_post_info')>=0){" +
                 "window.__DY_CAPTURE__.push(t);window.__DY_URLS__.push(String(u||''));" +
@@ -381,7 +387,7 @@ class PageBridge(private val context: Context) {
             "(function(){try{var s='';" +
                 "if(window.__DY_CAPTURE__)s+=window.__DY_CAPTURE__.join('');" +
                 "if(window._ROUTER_DATA)s+=JSON.stringify(window._ROUTER_DATA);" +
-                "if(s.indexOf('aweme_id')>=0||s.indexOf('play_addr')>=0||s.indexOf('flv_pull_url')>=0||" +
+                "if(/\"aweme_id\"\\s*:/.test(s)||s.indexOf('play_addr')>=0||s.indexOf('flv_pull_url')>=0||" +
                 "s.indexOf('hls_pull_url')>=0||s.indexOf('live_core_sdk_data')>=0||" +
                 "s.indexOf('image_post_info')>=0)return 'Y';" +
                 "return '';}catch(e){return ''}})()"

@@ -33,33 +33,37 @@ class ParseRepository(
         }
 
         val errors = mutableListOf<String>()
+        // 作品 ID 兜底用：短链/长链直取，页面抓取成功时也会被 res.id 覆盖
+        var awemeId: String? = LinkResolver.idFromUrl(raw)
 
         // 主通道：WebView 抓页面内嵌数据
         runCatching {
             val res = bridge.loadAndScrape(raw)
             val kind = LinkResolver.classifyUrl(res.finalUrl) ?: LinkKind.VIDEO
-            return when (kind) {
-                LinkKind.LIVE -> throw ParseException("这是直播间链接，请到「录播」页")
-                LinkKind.USER -> throw ParseException("这是主页链接，请到「批量」页")
-                else -> {
-                    // 用链接里的作品 ID 精确匹配，避免误取页面里的推荐流
-                    val expectedId = res.id ?: LinkResolver.idFromUrl(res.finalUrl) ?: LinkResolver.idFromUrl(raw)
-                    // 落到推荐首页且全程没解析出作品 ID 说明短链没解析到视频，
-                    // 多半是分享短码已过期/失效，抖音把失效短码回退到首页。
-                    val landedHome = res.finalUrl.contains("recommend") ||
-                        Regex("""^https?://(www\.)?douyin\.com/?$""").matches(res.finalUrl.trim())
-                    if (expectedId == null && landedHome) {
-                        throw ParseException(
-                            "这条分享链接没能解析到具体视频 —— 多半是短链已过期/失效。\n" +
-                                "请回到抖音 App 重新「分享 → 复制链接」，把完整的分享文案粘贴进来重试。"
-                        )
-                    }
-                    RouterDataParser.extractAweme(res.json, expectedId)
-                }
+            if (kind == LinkKind.LIVE) throw ParseException("这是直播间链接，请到「录播」页")
+            if (kind == LinkKind.USER) throw ParseException("这是主页链接，请到「批量」页")
+            val expectedId = res.id ?: LinkResolver.idFromUrl(res.finalUrl) ?: awemeId
+            if (expectedId != null) awemeId = expectedId
+            // 落到推荐首页且全程没解析出作品 ID 说明短链没解析到视频，
+            // 多半是分享短码已过期/失效，抖音把失效短码回退到首页。
+            val landedHome = res.finalUrl.contains("recommend") ||
+                Regex("""^https?://(www\.)?douyin\.com/?$""").matches(res.finalUrl.trim())
+            if (expectedId == null && landedHome) {
+                throw ParseException(
+                    "这条分享链接没能解析到具体视频 —— 多半是短链已过期/失效。\n" +
+                        "请回到抖音 App 重新「分享 → 复制链接」，把完整的分享文案粘贴进来重试。"
+                )
             }
+            return RouterDataParser.extractAweme(res.json, expectedId)
         }.onFailure { errors.add("· 页面抓取：${it.message ?: it.javaClass.simpleName}") }
 
-        // 兜底：yt-dlp（内置 python 3.8 过旧，多数情况不可用，仅供参考）
+        // 兜底 1：拿到作品 ID 后走页面内详情接口（页面自带 a_bogus 签名，比抓包稳）
+        if (!awemeId.isNullOrBlank()) {
+            runCatching { return api.detail(awemeId) }
+                .onFailure { errors.add("· 详情接口：${it.message ?: it.javaClass.simpleName}") }
+        }
+
+        // 兜底 2：yt-dlp（内置 python 3.8 过旧，多数情况不可用，仅供参考）
         if (prefs.ytDlpFallback) {
             runCatching { YtDlp.probe(context, raw) }.onSuccess { return it }
             errors.add("· yt-dlp：内置 python 过旧，暂不可用（可忽略）")
@@ -78,11 +82,18 @@ class ParseRepository(
             errors.add("· 接口翻页：返回空列表")
         }.onFailure { errors.add("· 接口翻页：${it.message ?: it.javaClass.simpleName}") }
         // 兜底：WebView 滚动加载全部（cursor=0 时才有意义）
+        // 抖音 2026-12 分享链跳到 iesdouyin.com/share/user/，该域名页面自带签名器、
+        // 比 www.douyin.com/user/ 更不容易被 ArgusSecurity 拦截；两个都试。
         if (cursor == 0L) {
-            runCatching {
-                val res = bridge.loadAndScrapeUserPage("https://www.douyin.com/user/$secUid")
-                return RouterDataParser.extractUserPosts(res.json, secUid)
-            }.onFailure { errors.add("· 页面抓取：${it.message ?: it.javaClass.simpleName}") }
+            for (pageUrl in listOf(
+                "https://www.iesdouyin.com/share/user/$secUid",
+                "https://www.douyin.com/user/$secUid"
+            )) {
+                runCatching {
+                    val res = bridge.loadAndScrapeUserPage(pageUrl)
+                    return RouterDataParser.extractUserPosts(res.json, secUid)
+                }.onFailure { errors.add("· 页面抓取($pageUrl)：${it.message ?: it.javaClass.simpleName}") }
+            }
         }
         throw ParseException("主页解析失败：\n" + errors.joinToString("\n"))
     }
