@@ -159,11 +159,20 @@ object HevcFlv {
             (c.toLong() shl 8) or d.toLong()
     }
 
-    /** HEVCDecoderConfigurationRecord → Annex-B VPS/SPS/PPS */
+    /**
+     * HEVCDecoderConfigurationRecord → Annex-B VPS/SPS/PPS。
+     *
+     * 标准 hvcC 布局（ISO/IEC 14496-15）：
+     *   byte 0..21 配置头；byte 22 = numOfArrays；byte 23 起是数组：
+     *     每个数组 = [completeness+NAL type(1)][numNalus(2)]，随后 numNalus 个 [len(2)][NAL]。
+     * 之前误把 byte 23 当 numOfArrays、从 byte 24 读数组，偏移一位 →
+     * 抖音 2026-12 新样本（byte22=3、byte23=0x20）被读成 32 个数组，参数集提取失败、
+     * ffmpeg 报 "PPS id out of range" 转码失败，最终回退成不可播的 FLV。
+     */
     private fun hvcCToAnnexB(d: ByteArray): ByteArray {
-        if (d.size < 24) return ByteArray(0)
-        val arrays = d[23].toInt() and 0xff
-        var off = 24
+        if (d.size < 23) return ByteArray(0)
+        val arrays = d[22].toInt() and 0xff
+        var off = 23
         val result = java.io.ByteArrayOutputStream()
         repeat(arrays) {
             if (off + 3 > d.size) return@repeat
